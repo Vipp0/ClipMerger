@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import re
-import tempfile
 import threading
 from pathlib import Path
 
@@ -37,7 +36,6 @@ ENDINGS = [("Pulita: finisce con la scena, senza la transizione", "clean"),
            ("Con la transizione e i titoli di coda", "credits")]
 COL_CHECK, COL_FILE, COL_START, COL_END, COL_DUR, COL_NUM, COL_TITLE, COL_STATUS, COL_SHOT, COL_PROGRESS = range(10)
 COL_EDITABLE = (COL_START, COL_END, COL_NUM, COL_TITLE)
-WORK_DIR = Path(tempfile.gettempdir()) / "ClipMerger_dividi"
 _AMBER = QBrush(QColor(255, 193, 7, 70))
 
 
@@ -48,6 +46,8 @@ def short_name(path: Path) -> str:
 
 class AnalyzeWorker(QThread):
     progress = Signal(float, str)
+    catalogue_ready = Signal(list)   # the series' list of titles, before the first file
+    file_done = Signal(object)       # one file's analysis, as soon as it is complete
     done = Signal(list, list)
     failed = Signal(str)
 
@@ -64,9 +64,11 @@ class AnalyzeWorker(QThread):
                 if series_id and profile.reads_titles:  # the list is needed to name the pieces
                     self.progress.emit(0.0, "Scarico la lista dei titoli da TMDB...")
                     catalogue = titoli.download_catalogue(series_id, season, key)
+            self.catalogue_ready.emit(catalogue)
             result = dividi.analizza(
-                files, profile, catalogue, ffmpeg, ffprobe, WORK_DIR,
-                progress=lambda f, text: self.progress.emit(f, text), cancelled=self.isInterruptionRequested)
+                files, profile, catalogue, ffmpeg, ffprobe, dividi.cache_root(),
+                progress=lambda f, text: self.progress.emit(f, text), cancelled=self.isInterruptionRequested,
+                on_file=lambda i, res: self.file_done.emit(res), series_id=series_id, season=season)
         except dividi.Annullato:
             return
         except (titoli.TitoliError, dividi.DividiError) as exc:
@@ -136,6 +138,7 @@ class DividiTab(QWidget):
         self._filling = False
         self._build_ui()
         self._load_settings()
+        dividi.prune_cache()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -262,6 +265,12 @@ class DividiTab(QWidget):
             "In alcuni pezzi le bande ai lati dell'immagine sono verdi nel file originale invece che nere. "
             "Con questa casella diventano nere, senza toccare l'immagine.")
         extra.addWidget(self.bars_check, 2, 0, 1, 2)
+        self.auto_check = QCheckBox("Taglia subito le puntate sicure, senza aspettare la fine dell'analisi")
+        self.auto_check.setToolTip(
+            "Appena un file è analizzato, le sue puntate sicure vanno in coda e partono (una lavorazione per file). "
+            "Quelle da controllare restano in tabella, senza spunta: le correggi tu e le aggiungi dopo, anche in un'altra "
+            "sessione (le analisi si conservano).")
+        extra.addWidget(self.auto_check, 3, 0, 1, 2)
         extra.setColumnStretch(1, 1)
         extra_box = QGroupBox("Tagli e pezzi")
         extra_box.setLayout(extra)
@@ -328,6 +337,7 @@ class DividiTab(QWidget):
         self.season_spin.setValue(int(qs.value("dividi/stagione", 1)))
         self.key_edit.setText(str(qs.value("dividi/chiave", "")))
         self.name_edit.setText(str(qs.value("dividi/nome_serie", "")))
+        self.auto_check.setChecked(str(qs.value("dividi/taglia_subito", "false")).lower() == "true")
         index = self.style_combo.findData(str(qs.value("dividi/stile", "filebot")))
         self.style_combo.setCurrentIndex(max(index, 0))
         self._refresh_list_status()
@@ -341,6 +351,7 @@ class DividiTab(QWidget):
         qs.setValue("dividi/chiave", self.key_edit.text().strip())
         qs.setValue("dividi/nome_serie", self.name_edit.text().strip())
         qs.setValue("dividi/stile", self.style_combo.currentData())
+        qs.setValue("dividi/taglia_subito", self.auto_check.isChecked())
 
     def _profile(self) -> dividi.Profile:
         return self.profile_bar.current() or dividi.STANDARD
@@ -545,15 +556,13 @@ class DividiTab(QWidget):
         idle = self.state == "idle"
         self.analyze_btn.setText("Annulla" if self.state == "analyzing" else "Analizza")
         self.analyze_btn.setEnabled(idle or self.state == "analyzing")
-        ready = idle and any(p is not None for _, p, _ in self.entries)
+        ready = any(p is not None for _, p, _ in self.entries)  # also while the analysis goes on: the rows already there can start
         self.start_btn.setEnabled(ready)
         self.queue_btn.setEnabled(ready)
         for w in (self.folder_edit, self.output_edit, self.profile_bar, self.series_edit, self.search_btn,
                   self.season_spin, self.key_edit, self.list_btn, self.enc_panel, self.ending_combo,
-                  self.prologue_combo, self.bars_check, self.style_combo, self.name_edit):
+                  self.prologue_combo, self.bars_check, self.style_combo, self.name_edit, self.auto_check):
             w.setEnabled(idle)
-        self.table.setEditTriggers(
-            (QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed) if idle else QAbstractItemView.NoEditTriggers)
         for name in ("analyze_btn", "start_btn"):
             btn = getattr(self, name)
             btn.setObjectName("danger" if btn.text() in ("Annulla", "Stop") else "")
@@ -661,11 +670,16 @@ class DividiTab(QWidget):
         self.season = season
         self.entries = []
         self.job_rows = {}
+        self.file_notes = {}
+        self.catalogue = []
         self.table.setRowCount(0)
         self.progress.setValue(0)
-        self.info_label.setText("Analisi in corso: ci vuole circa mezzo minuto per file...")
+        self.info_label.setText("Analisi in corso: le puntate compaiono in tabella file per file (quelle già analizzate in "
+                                "precedenza subito)...")
         worker = AnalyzeWorker(tools[0], tools[1], list(self.files), profile, series, season, self._key())
         worker.progress.connect(self._on_analysis_progress)
+        worker.catalogue_ready.connect(self._on_catalogue_ready)
+        worker.file_done.connect(self._on_file_analyzed)
         worker.done.connect(self._on_analysis_done)
         worker.failed.connect(self._on_analysis_failed)
         self.analyze_worker = worker
@@ -676,13 +690,14 @@ class DividiTab(QWidget):
         worker = self.analyze_worker
         if worker is not None:
             for sig, slot in ((worker.progress, self._on_analysis_progress), (worker.done, self._on_analysis_done),
-                              (worker.failed, self._on_analysis_failed)):
+                              (worker.failed, self._on_analysis_failed), (worker.catalogue_ready, self._on_catalogue_ready),
+                              (worker.file_done, self._on_file_analyzed)):
                 sig.disconnect(slot)
             worker.requestInterruption()
             self.retired_workers = [w for w in self.retired_workers if w.isRunning()] + [worker]
             self.analyze_worker = None
         self.progress.setValue(0)
-        self.info_label.setText("Analisi annullata.")
+        self.info_label.setText("Analisi annullata: i file già analizzati restano in tabella e non andranno rifatti.")
         self._set_state("idle")
 
     def _on_analysis_progress(self, fraction: float, text: str):
@@ -697,33 +712,70 @@ class DividiTab(QWidget):
         self._refresh_list_status()
         QMessageBox.warning(self, "Analisi non riuscita", message)
 
-    def _on_analysis_done(self, analyses: list, catalogue: list):
-        self.analyze_worker = None
+    def _on_catalogue_ready(self, catalogue: list):
         self.catalogue = catalogue
-        self.entries = []
-        self.job_rows = {}
-        self.file_notes = {fa.path: fa for fa in analyses}
-        for fa in analyses:
-            if fa.error or not fa.pieces:
-                self.entries.append((fa.path, None, fa.error or "Nessuna puntata trovata"))
-            for piece in fa.pieces:
-                self.entries.append((fa.path, piece, ""))
+
+    def _on_file_analyzed(self, fa: dividi.FileAnalysis):
+        """One file is complete: its pieces join the table at once (the others are still being analysed), and with
+        «taglia subito» the sure ones go to the queue."""
+        self.file_notes[fa.path] = fa
+        first = len(self.entries)
+        if fa.error or not fa.pieces:
+            self.entries.append((fa.path, None, fa.error or "Nessuna puntata trovata"))
+        for piece in fa.pieces:
+            self.entries.append((fa.path, piece, ""))
         self._filling = True
-        self.table.setRowCount(0)
-        for path, piece, error in self.entries:
+        for path, piece, error in self.entries[first:]:
             self._add_row(path, piece, error)
         self._filling = False
-        self._apply_prologue_choice()
+        rows = list(range(first, len(self.entries)))
+        self._apply_prologue_choice(rows=rows)
+        self._mark_existing(rows)
+        self._refresh_buttons()
+        if self.auto_check.isChecked():
+            todo = [r for r in rows if self.entries[r][1] is not None and self.table.item(r, COL_CHECK).checkState() == Qt.Checked]
+            if todo:
+                self._enqueue(True, todo, auto=True)
+
+    def _on_analysis_done(self, analyses: list, catalogue: list):
+        self.analyze_worker = None
         sure = sum(1 for _, p, _ in self.entries if p is not None and p.sure)
         total = sum(1 for _, p, _ in self.entries if p is not None)
         self.progress.setValue(100)
         n_interlaced = sum(1 for fa in analyses if fa.interlaced)
+        n_saved = sum(1 for fa in analyses if fa.cached)
         self.info_label.setText(
             f"Puntate trovate: {total} — sicure: {sure}, da controllare: {total - sure}"
             + (" (guarda la colonna «Titolo sullo schermo» e correggi)" if total - sure else "")
-            + (f" — file interlacciati: {n_interlaced}" if n_interlaced else ""))
+            + (f" — file interlacciati: {n_interlaced}" if n_interlaced else "")
+            + (f" — già analizzati in precedenza: {n_saved}" if n_saved else ""))
         self._set_state("idle")
         self._refresh_list_status()
+
+    def _output_dir(self) -> Path | None:
+        text = self.output_edit.text().strip()
+        if text:
+            return Path(text)
+        return self.files[0].parent / "puntate divise" if self.files else None
+
+    def _mark_existing(self, rows: list[int]) -> None:
+        """A piece whose file is already in the output folder (made in this or an earlier session) is marked and not
+        ticked: it would only be skipped by the queue."""
+        out = self._output_dir()
+        if out is None or not out.is_dir():
+            return
+        have = {p.stem.lower() for p in out.iterdir() if p.is_file()}
+        names = self._output_names([r for r, (_, p, _) in enumerate(self.entries) if p is not None])
+        for r in rows:
+            if r in names and names[r].lower() in have:
+                self.table.item(r, COL_STATUS).setText("Già creata")
+                self.table.item(r, COL_CHECK).setCheckState(Qt.Unchecked)
+
+    def _keep_analysis(self, row: int) -> None:
+        """What was corrected by hand is kept with the saved analysis of the file."""
+        fa = self.file_notes.get(self.entries[row][0]) if 0 <= row < len(self.entries) else None
+        if fa is not None:
+            dividi.save_analysis(fa)
 
     # ------------------------------------------------------------------ table
     @staticmethod
@@ -856,6 +908,7 @@ class DividiTab(QWidget):
                     item.setText(ep.title)
                     self.table.item(row, COL_NUM).setText(self._num_text(piece))
                 self._mark_manual(row, piece, title_checked=True)
+            self._keep_analysis(row)
         finally:
             self._filling = False
 
@@ -882,12 +935,12 @@ class DividiTab(QWidget):
         layout.addWidget(label)
         dialog.exec()
 
-    def _apply_prologue_choice(self):
+    def _apply_prologue_choice(self, *_, rows: list[int] | None = None):
         """The first piece of each file starts either with the untitled opening bit or at its own cup."""
         drop = self.prologue_combo.currentData() == "drop"
         self._filling = True
         for row, (_, piece, _) in enumerate(self.entries):
-            if piece is None or piece.prologue_start is None:
+            if piece is None or piece.prologue_start is None or (rows is not None and row not in rows):
                 continue
             piece.start = piece.cup_cut if drop else piece.prologue_start
             self.table.item(row, COL_START).setText(fmt_time(piece.start))
@@ -913,9 +966,11 @@ class DividiTab(QWidget):
             names[row] = stem if seen[stem.lower()] == 1 else f"{stem} ({seen[stem.lower()]})"
         return names
 
-    def _enqueue(self, start_now: bool):
-        rows = [r for r, (_, p, _) in enumerate(self.entries)
-                if p is not None and self.table.item(r, COL_CHECK).checkState() == Qt.Checked]
+    def _enqueue(self, start_now: bool, rows: list[int] | None = None, auto: bool = False):
+        """The ticked pieces (or `rows`) go to the queue as one job. `auto`: it is the «taglia subito» of one file."""
+        if rows is None:
+            rows = [r for r, (_, p, _) in enumerate(self.entries)
+                    if p is not None and self.table.item(r, COL_CHECK).checkState() == Qt.Checked]
         if not rows:
             QMessageBox.information(self, "Niente da fare", "Seleziona almeno una puntata nella tabella (casella a sinistra).")
             return
@@ -926,7 +981,7 @@ class DividiTab(QWidget):
         if any(f.resolve().parent == output_dir.resolve() for f in self.files):
             QMessageBox.warning(self, "Cartella di output", "La cartella di output coincide con quella dei file: sceglierne un'altra.")
             return
-        names = self._output_names(rows)
+        names = self._output_names([r for r, (_, p, _) in enumerate(self.entries) if p is not None])  # all rows: the same names in every session
         self._save_settings()
         opts = self.enc_panel.options()
         hw = self.enc_panel.hw_encoders
@@ -942,7 +997,8 @@ class DividiTab(QWidget):
                 "deinterlace": mode == "always" or (mode == "auto" and piece.interlaced),
                 "bars": list(piece.bars) if (self.bars_check.isChecked() and piece.bars) else None},
                 weight=max(piece.end - piece.start, 1.0)))
-        job = coda.Job("dividi", f"Dividi puntate · {len(units)} pezzi",
+        where = f"{short_name(first)} · " if auto else ""
+        job = coda.Job("dividi", f"Dividi puntate · {where}{len(units)} pezzi",
                        f"Profilo: {self._profile().name} · {encoding.summary(opts)}", opts.parallel, units, str(output_dir))
         for row in rows:
             self.table.item(row, COL_STATUS).setText("In coda")

@@ -16,13 +16,18 @@ Uso da riga di comando (per fare a mano il campione di un profilo):
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -176,6 +181,8 @@ class FileAnalysis:
     tail_start: float | None = None  # where the ending begins (the "TV switching off" effect, else the credits)
     pieces: list[Piece] = field(default_factory=list)
     error: str | None = None
+    folder: Path | None = None  # where this analysis is kept on disk (see save_analysis)
+    cached: bool = False        # it was read from there instead of being done now
 
 
 # ---------------------------------------------------------------------------- the cup sample
@@ -603,6 +610,29 @@ def analizza_file(ffmpeg: str, ffprobe: str, path: Path, profile: Profile, sampl
                   catalogue: list[titoli.Episodio], used: set[int], work: Path, first_no: int,
                   progress=None, cancelled=None) -> FileAnalysis:
     """progress(fraction 0..1, text). Pieces and their titles; nothing is written but pictures in `work`."""
+    res = scan_file(ffmpeg, ffprobe, path, profile, sample, progress, cancelled)
+    if not res.error and res.pieces:
+        name_pieces(ffmpeg, path, res, profile, catalogue, used, work, first_no, cancelled, progress)
+    return res
+
+
+def name_pieces(ffmpeg: str, path: Path, res: FileAnalysis, profile: Profile, catalogue: list[titoli.Episodio],
+                used: set, folder: Path, first_no: int, cancelled=None, progress=None) -> None:
+    """Number and title of every piece of a scanned file: read from the picture, else «Parte N». Needs what the
+    files before it took (`used`, `first_no`), so files are named one after the other."""
+    if profile.reads_titles:
+        if progress:
+            progress(0.9, f"{path.name}: leggo i titoli")
+        read_titles(ffmpeg, path, res.pieces, first_no, profile, folder, catalogue, used, cancelled)
+    else:
+        for k, piece in enumerate(res.pieces):
+            piece.title, piece.score = f"Parte {first_no + k}", 1.0
+
+
+def scan_file(ffmpeg: str, ffprobe: str, path: Path, profile: Profile, sample: np.ndarray,
+              progress=None, cancelled=None) -> FileAnalysis:
+    """The heavy part of the analysis of one file: where the pieces are (not yet what they are called). Files do not
+    depend on each other here, so several can be scanned at the same time."""
     res = FileAnalysis(path)
     info = merger.probe(ffprobe, path)
     res.duration = info.duration
@@ -617,8 +647,7 @@ def analizza_file(ffmpeg: str, ffprobe: str, path: Path, profile: Profile, sampl
         bounds = [0.0] + black_cuts(stretches, res.duration, profile.min_piece) + [res.duration]
         applog.log.info("Dividi: %s -> %d neri, %d pezzi", path.name, len(stretches), len(bounds) - 1)
         for k in range(len(bounds) - 1):
-            res.pieces.append(Piece(start=bounds[k], end=bounds[k + 1], cup_cut=bounds[k], title=f"Parte {first_no + k}",
-                                    score=1.0, interlaced=res.interlaced))
+            res.pieces.append(Piece(start=bounds[k], end=bounds[k + 1], cup_cut=bounds[k], interlaced=res.interlaced))
         for piece in res.pieces:
             piece.bars = detect_bars(ffmpeg, path, piece.start, piece.end, info.width)
         if progress:
@@ -636,11 +665,6 @@ def analizza_file(ffmpeg: str, ffprobe: str, path: Path, profile: Profile, sampl
             return res
         for piece in res.pieces:
             piece.bars = detect_bars(ffmpeg, path, piece.start, piece.end, info.width)
-        if progress:
-            progress(0.8, f"{path.name}: leggo i titoli")
-        read_titles(ffmpeg, path, res.pieces, first_no, profile, work, catalogue, used, cancelled)
-        if progress:
-            progress(1.0, f"{path.name}: fatto")
         return res
     if progress:
         progress(0.0, f"{path.name}: cerco il filmato di stacco")
@@ -683,43 +707,168 @@ def analizza_file(ffmpeg: str, ffprobe: str, path: Path, profile: Profile, sampl
 
     for piece in res.pieces:
         piece.bars = detect_bars(ffmpeg, path, piece.start, piece.end, info.width)
-    if profile.read_titles:
-        if progress:
-            progress(0.9, f"{path.name}: leggo i titoli")
-        read_titles(ffmpeg, path, res.pieces, first_no, profile, work, catalogue, used, cancelled)
-    else:
-        for k, piece in enumerate(res.pieces):
-            piece.title, piece.score = f"Parte {first_no + k}", 1.0
-    if progress:
-        progress(1.0, f"{path.name}: fatto")
     return res
 
 
+# ---------------------------------------------------------------------------- the saved analyses
+CACHE_VERSION = 1       # raise it when the analysis itself changes, so that old saved ones are not trusted
+ANALYSIS_PARALLEL = 2   # files scanned at the same time
+_PIECE_KEYS = ("start", "end", "cup_cut", "cup_found", "snapped", "read_lines", "number", "season", "title", "score",
+               "ambiguous", "interlaced", "bars", "prologue_start", "tail", "caption")
+
+
+def cache_root() -> Path:
+    """Where the analyses are kept: one folder per file (and per way of analysing it)."""
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(base) / "ClipMerger" / "analisi"
+
+
+def cache_key(path: Path, profile: Profile, series_id: int | None, season: int) -> str:
+    """Names the saved analysis of a file: it holds as long as the file, the profile, the series and the season are
+    the same."""
+    try:
+        st = path.stat()
+        stamp = [st.st_size, st.st_mtime_ns]
+    except OSError:
+        stamp = [0, 0]
+    raw = json.dumps([CACHE_VERSION, str(path).lower(), stamp, profile.to_dict(), series_id or 0, season],
+                     sort_keys=True, ensure_ascii=True)
+    return hashlib.sha1(raw.encode("ascii")).hexdigest()[:20]
+
+
+def save_analysis(res: FileAnalysis) -> None:
+    """Keeps the analysis of a file (and the picture of each title) so that it does not have to be done again, with
+    the corrections made by hand. Nothing is kept for a file that failed."""
+    if res.folder is None or res.error:
+        return
+    try:
+        keep = set()
+        pieces = []
+        for p in res.pieces:
+            d = {k: getattr(p, k) for k in _PIECE_KEYS}
+            if p.thumb is not None and p.thumb.parent == res.folder:
+                d["thumb"] = p.thumb.name
+                keep.add(p.thumb.name)
+            pieces.append(d)
+        for shot in res.folder.glob("p*.png"):  # the other frames that were looked at are not needed any more
+            if shot.name not in keep:
+                shot.unlink(missing_ok=True)
+        data = {"version": CACHE_VERSION, "duration": res.duration, "opening_end": res.opening_end,
+                "credits_start": res.credits_start, "interlaced": res.interlaced, "interlace_note": res.interlace_note,
+                "tail_start": res.tail_start, "pieces": pieces}
+        tmp = res.folder / "analisi.json.tmp"
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(res.folder / "analisi.json")
+    except OSError as exc:
+        applog.log.warning("Analisi non salvata (%s): %s", res.path.name, exc)
+
+
+def load_analysis(path: Path, folder: Path) -> FileAnalysis | None:
+    """The saved analysis of a file, or None if there is none (or it can't be read)."""
+    try:
+        data = json.loads((folder / "analisi.json").read_text(encoding="utf-8"))
+        if data.get("version") != CACHE_VERSION:
+            return None
+        res = FileAnalysis(path, data["duration"], data["opening_end"], data["credits_start"], data["interlaced"],
+                           data["interlace_note"], data["tail_start"], folder=folder, cached=True)
+        pair = lambda v: tuple(v) if v else None
+        for d in data["pieces"]:
+            p = Piece(**{k: d[k] for k in _PIECE_KEYS})
+            p.bars, p.tail, p.caption = pair(p.bars), pair(p.tail), pair(p.caption)
+            p.thumb = folder / d["thumb"] if d.get("thumb") else None
+            res.pieces.append(p)
+        return res
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def prune_cache(max_age_days: int = 90) -> None:
+    """Saved analyses nobody has opened for a long time are removed."""
+    limit = time.time() - max_age_days * 86400
+    try:
+        for folder in cache_root().iterdir():
+            f = folder / "analisi.json"
+            if folder.is_dir() and (not f.exists() or f.stat().st_mtime < limit):
+                shutil.rmtree(folder, ignore_errors=True)
+    except OSError:
+        pass
+
+
+_PARTE = re.compile(r"Parte \d+")
+
+
 def analizza(files: list[Path], profile: Profile, catalogue: list[titoli.Episodio], ffmpeg: str, ffprobe: str,
-             work: Path, progress=None, cancelled=None) -> list[FileAnalysis]:
-    shutil.rmtree(work, ignore_errors=True)
+             work: Path, progress=None, cancelled=None, on_file=None, series_id: int | None = None, season: int = 0,
+             parallel: int = ANALYSIS_PARALLEL) -> list[FileAnalysis]:
+    """Analyses the files, `parallel` at a time; `work` is the folder where the saved analyses are kept (a file already
+    analysed in the same way is not analysed again). `on_file(index, analysis)` is called, in the order of the files,
+    as soon as each one is complete, so that the caller can show it and even start working on it."""
     work.mkdir(parents=True, exist_ok=True)
     sample = load_sample(profile) if profile.method == "sample" else None
-    out: list[FileAnalysis] = []
-    used: set[int] = set()
-    first_no = 1
-    for i, f in enumerate(files):
-        def report(frac: float, text: str, i=i):
-            if cancelled is not None and cancelled():
-                raise Annullato()
-            if progress:
-                progress((i + frac) / len(files), text)
-        folder = work / f"file{i:02d}"  # one folder per file, so that each OCR run only reads that file's pictures
+    n = len(files)
+    done = [0.0] * n
+    lock = threading.Lock()
+
+    def report(i: int, frac: float, text: str):
+        if cancelled is not None and cancelled():
+            raise Annullato()
+        with lock:
+            done[i] = frac
+            total = sum(done) / n
+        if progress:
+            progress(total, text)
+
+    def scan(i: int) -> FileAnalysis:
+        f = files[i]
+        folder = work / cache_key(f, profile, series_id, season)
+        saved = load_analysis(f, folder)
+        if saved is not None:
+            folder.touch()
+            return saved
+        shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True, exist_ok=True)
         try:
-            res = analizza_file(ffmpeg, ffprobe, f, profile, sample, catalogue, used, folder, first_no, report, cancelled)
+            res = scan_file(ffmpeg, ffprobe, f, profile, sample, lambda frac, text: report(i, frac * 0.9, text), cancelled)
         except Annullato:
             raise
         except Exception as exc:  # one bad file must not stop the others
             applog.log_exception("Dividi puntate (analisi)", exc)
             res = FileAnalysis(f, error=applog.describe_exception(exc))
-        first_no += len(res.pieces)
-        out.append(res)
+        res.folder = folder
+        return res
+
+    out: list[FileAnalysis] = []
+    used: set = set()
+    first_no = 1
+    pool = ThreadPoolExecutor(max_workers=max(1, parallel))
+    futures = [pool.submit(scan, i) for i in range(n)]
+    try:
+        for i, future in enumerate(futures):
+            res = future.result()
+            if res.cached:  # what it took from the series' list is taken again, so the files after it see it
+                for k, p in enumerate(res.pieces):
+                    if p.number is not None:
+                        used.add((p.season, p.number))
+                    if not profile.reads_titles and _PARTE.fullmatch(p.title):  # numbered by their place in this run
+                        p.title = f"Parte {first_no + k}"
+            elif not res.error and res.pieces:
+                f = files[i]
+                try:
+                    name_pieces(ffmpeg, f, res, profile, catalogue, used, res.folder, first_no, cancelled,
+                                lambda frac, text: report(i, frac, text))
+                    save_analysis(res)
+                except Annullato:
+                    raise
+                except Exception as exc:
+                    applog.log_exception("Dividi puntate (analisi)", exc)
+                    res = FileAnalysis(f, error=applog.describe_exception(exc))
+            first_no += len(res.pieces)
+            report(i, 1.0, f"{files[i].name}: fatto")
+            out.append(res)
+            if on_file is not None:
+                on_file(i, res)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
     if progress:
         progress(1.0, "Analisi completata")
     return out
