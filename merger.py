@@ -754,6 +754,11 @@ def run_merge_pass(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         creationflags=CREATE_NO_WINDOW,
     )
+    # ffmpeg's messages are read all along in a thread of their own: a file with damaged frames makes it write
+    # one error per frame, the pipe fills up and ffmpeg would wait forever (the job stuck at 99%).
+    err_lines: list[str] = []
+    err_reader = threading.Thread(target=lambda: err_lines.extend(proc.stderr), daemon=True)
+    err_reader.start()
     applog.track(proc.pid, "ffmpeg")
     cancelled = False
     try:
@@ -787,8 +792,12 @@ def run_merge_pass(
             "annullato" if cancelled else f"codice {applog.signed_code(proc.returncode)}", time.monotonic() - started,
             f", {peak}" if peak else "")
 
+    err_reader.join(timeout=5)
+    if proc.returncode == 0 and err_lines:  # finished, but complained along the way (e.g. damaged frames)
+        applog.log.warning("ffmpeg#%s ha segnalato %d errori, per esempio:\n%s", proc.pid, len(err_lines),
+                           "".join(err_lines[:5]).strip())
     if proc.returncode != 0:
-        stderr = proc.stderr.read() if proc.stderr else ""
+        stderr = "".join(err_lines)
         applog.log.error("ffmpeg#%s ha fallito (codice %s). Messaggio completo:\n%s", proc.pid, applog.signed_code(proc.returncode), stderr.strip())
         raise MergeError(f"ffmpeg ha fallito (codice {proc.returncode}): {stderr.strip()[-800:]}")
 
